@@ -179,7 +179,38 @@ public class ProjectServiceImpl implements ProjectService {
         if (req.getProjectName() == null || req.getProjectName().isBlank()) {
             throw new IllegalArgumentException("项目名称不能为空");
         }
-        if (req.getContractAmount() != null && req.getContractAmount().compareTo(BigDecimal.ZERO) < 0) {
+        // 2026-12-09：项目名称超长会撞 fin_project.project_name varchar(128)，此前只靠前端 maxlength 挡，
+        // 直连接口时异常变 500。这里给业务级提示。
+        if (req.getProjectName().trim().length() > 128) {
+            throw new IllegalArgumentException("项目名称不能超过 128 个字符");
+        }
+        // 客户必填（2026-12-09 线上实例 PJ-20261209-0002 复盘）：
+        // 此前客户只在「传了才解析」，两个都为空就直接兜成 customer_id=0，
+        // 结果是列表/详情客户名空白、开票带不出购方六要素、看板客户维度缺一条。
+        // 口径与 applyCustomer 一致：customerId>0 或非空 customerName，二者满足其一即可。
+        if ((req.getCustomerId() == null || req.getCustomerId() <= 0)
+                && (req.getCustomerName() == null || req.getCustomerName().isBlank())) {
+            throw new IllegalArgumentException("客户名称不能为空");
+        }
+        if (req.getCustomerName() != null && req.getCustomerName().trim().length() > 128) {
+            throw new IllegalArgumentException("客户名称不能超过 128 个字符");
+        }
+        // 销售经理必填：fin_project.sales_manager_id 是数据归属、签约通知、业绩看板的唯一来源，
+        // 留空的项目对销售本人不可见、签不了约也发不出通知。
+        if (req.getSalesManagerId() == null || req.getSalesManagerId() <= 0) {
+            throw new IllegalArgumentException("销售经理不能为空");
+        }
+        if (userMapper.selectCount(new LambdaQueryWrapper<User>()
+                .eq(User::getId, req.getSalesManagerId())
+                .eq(User::getStatus, "ENABLED")) == 0) {
+            throw new IllegalArgumentException("销售经理不存在或已停用");
+        }
+        // 合同金额必填（fin_project.contract_amount 是 NOT NULL）：此前 null 会直插数据库报 500，
+        // 这里转成业务提示；0 元合同允许在草稿阶段存在，提交审批时再卡 >0（见 submit）。
+        if (req.getContractAmount() == null) {
+            throw new IllegalArgumentException("合同总金额不能为空");
+        }
+        if (req.getContractAmount().compareTo(BigDecimal.ZERO) < 0) {
             throw new IllegalArgumentException("合同总金额不能为负");
         }
         Project p = new Project();
@@ -235,9 +266,23 @@ public class ProjectServiceImpl implements ProjectService {
                 || (req.getCustomerName() != null && !req.getCustomerName().isBlank())) {
             applyCustomer(exist, req);
         }
-        if (req.getSalesManagerId() != null) exist.setSalesManagerId(req.getSalesManagerId());
+        if (req.getSalesManagerId() != null) {
+            // 2026-12-09：与 create 同口径——不能把销售经理改成 0 或不存在的用户
+            if (req.getSalesManagerId() <= 0
+                    || userMapper.selectCount(new LambdaQueryWrapper<User>()
+                    .eq(User::getId, req.getSalesManagerId())
+                    .eq(User::getStatus, "ENABLED")) == 0) {
+                throw new IllegalArgumentException("销售经理不存在或已停用");
+            }
+            exist.setSalesManagerId(req.getSalesManagerId());
+        }
         // contractStatus 不再随编辑变更（V46 起由 sign() 独占驱动）
-        if (req.getContractAmount() != null) exist.setContractAmount(req.getContractAmount());
+        if (req.getContractAmount() != null) {
+            if (req.getContractAmount().compareTo(BigDecimal.ZERO) < 0) {
+                throw new IllegalArgumentException("合同总金额不能为负");
+            }
+            exist.setContractAmount(req.getContractAmount());
+        }
         // V77：票款勾稽开关（传了才改，与 projectName / salesManagerId 同语义）
         if (req.getAllowInvoiceBeforeReceipt() != null) {
             exist.setAllowInvoiceBeforeReceipt(req.getAllowInvoiceBeforeReceipt());
@@ -543,6 +588,17 @@ public class ProjectServiceImpl implements ProjectService {
                 .eq(Item::getProjectId, exist.getId()));
         if (itemCount == 0) {
             throw new IllegalArgumentException("请先填写货物明细后再提交审批");
+        }
+        // 2026-12-09：提交审批前的最后一道闸——草稿期允许空值先用着，进流程前必须补齐，
+        // 否则审批通过后单据就锁死（APPROVED 不可编辑），像 PJ-20261209-0002 那样补都补不了。
+        if (exist.getCustomerId() == null || exist.getCustomerId() <= 0) {
+            throw new IllegalArgumentException("请先补全客户名称后再提交审批");
+        }
+        if (exist.getSalesManagerId() == null || exist.getSalesManagerId() <= 0) {
+            throw new IllegalArgumentException("请先补全销售经理后再提交审批");
+        }
+        if (exist.getContractAmount() == null || exist.getContractAmount().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("合同总金额必须大于 0 才能提交审批");
         }
         // 重报先终结旧流程实例：驳回时 moveActivityIdTo 后旧实例仍活着（任务退回目标节点），
         // 不终结会出现「旧实例待办 + 新实例待办」双份（2026-10-22 修）
