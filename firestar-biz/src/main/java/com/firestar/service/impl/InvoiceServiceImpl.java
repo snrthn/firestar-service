@@ -7,6 +7,7 @@ import com.firestar.annotation.Auditable;
 import com.firestar.common.BatchLoader;
 import com.firestar.common.DataScopeHelper;
 import com.firestar.common.FlowNodeUtil;
+import com.firestar.common.SecurityContextUtils;
 import com.firestar.dto.AllocationItem;
 import com.firestar.dto.AllocationVO;
 import com.firestar.dto.InvoiceIssueRequest;
@@ -433,8 +434,10 @@ public class InvoiceServiceImpl implements InvoiceService {
         // V97 职责分离（虎哥 2026-11-01 拍板「做硬性拦截」）：开票人不得为申请人本人。
         // 否则「申请 → 审批 → 开票」三节点实际由同一人闭环，事前申请与事后开票的相互制衡形同虚设。
         // 注意 applicantId 为 null 的老数据不拦（无法判定归属，按放行处理，避免历史单开不出票）。
+        // 2026-12-09 虎哥：ROLE_ADMIN 豁免（管理员本就是超权角色，写/看/删均已对其放行）；
+        // 普通开票员仍受硬性拦截，职责分离对业务岗不变。clerkId 照记当前操作人，审计链不断。
         Long clerk = currentUserId();
-        if (clerk != null && clerk.equals(r.getApplicantId())) {
+        if (!SecurityContextUtils.isAdmin() && clerk != null && clerk.equals(r.getApplicantId())) {
             throw new IllegalArgumentException(
                     "开票人与申请人不可为同一人（职责分离），请由其他开票员开具该发票");
         }
