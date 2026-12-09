@@ -26,7 +26,7 @@ public class ProjectChange extends LogicDeleteEntity {
 
     private static final long serialVersionUID = 1L;
 
-    /** 变更单号 CHG-{yyyyMMdd}-{id 四位补齐} */
+    /** 变更单号 CHG-{yyyyMMdd}-{当日序号三位}（insert 前生成，不依赖自增 id） */
     private String changeNo;
 
     /** 项目 ID → fin_project.id */

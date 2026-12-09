@@ -165,10 +165,10 @@ public class ProjectChangeServiceImpl implements ProjectChangeService {
         change.setApplicantId(currentUserId());
         change.setAppliedAt(LocalDateTime.now());
         change.setCreatedBy(currentUserId());
-        // 先插单拿自增 ID：change_no 与 Flowable businessKey 都要用
+        // change_no 在 insert 前生成：表字段 NOT NULL 无默认值，不能先插后回填
+        // （Flowable businessKey 仍用 insert 后拿到的自增 ID，见下方 start）
+        change.setChangeNo(generateChangeNo());
         changeMapper.insert(change);
-        change.setChangeNo(generateChangeNo(change.getId()));
-        changeMapper.updateById(change);
 
         // 明细 diff 落库（校验已在插单前统一做完）
         if (itemsChanged) {
@@ -204,10 +204,12 @@ public class ProjectChangeServiceImpl implements ProjectChangeService {
         return change.getId();
     }
 
-    /** 生成变更单号 CHG-{yyyyMMdd}-{id 四位补齐} */
-    private String generateChangeNo(Long changeId) {
-        return String.format("%s-%s-%04d", CHANGE_NO_PREFIX,
-                LocalDateTime.now().format(CHANGE_NO_DATE_FMT), changeId);
+    /** 生成变更单号 CHG-{yyyyMMdd}-{当日序号三位}：与退货/收款同构，insert 前生成不依赖自增 id */
+    private String generateChangeNo() {
+        String date = LocalDateTime.now().format(CHANGE_NO_DATE_FMT);
+        Long count = changeMapper.selectCount(new LambdaQueryWrapper<ProjectChange>()
+                .likeRight(ProjectChange::getChangeNo, CHANGE_NO_PREFIX + "-" + date + "-"));
+        return String.format("%s-%s-%03d", CHANGE_NO_PREFIX, date, (count == null ? 0 : count) + 1);
     }
 
     /**
