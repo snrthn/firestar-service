@@ -1,11 +1,13 @@
 package com.firestar.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.firestar.common.ImportContext;
 import com.firestar.common.ImportStatus;
 import com.firestar.common.ExcelReadUtil;
 import com.firestar.common.ExcelTemplateUtil;
 import com.firestar.common.DataScopeHelper;
+import com.firestar.common.SecurityContextUtils;
 import com.firestar.dto.ImportColumnDef;
 import com.firestar.entity.FileStorage;
 import com.firestar.entity.ImportBatch;
@@ -22,6 +24,7 @@ import com.firestar.dto.NotifyCommand;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -62,7 +65,10 @@ import java.util.stream.Collectors;
 public class ImportServiceImpl implements ImportService {
 
     private static final DateTimeFormatter BATCH_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
-    private static final int MAX_FILE_BYTES = 5 * 1024 * 1024; // 5MB
+    /** 单文件硬上限 5MB（P1-2：真正生效——submit 落库前按字节校验，与前端 5MB 提示口径一致） */
+    private static final int MAX_FILE_BYTES = 5 * 1024 * 1024;
+    /** 僵尸批次判定阈值：active_flag=1 且 started_at 超过此时长的批次视为进程残留（P0-1 兜底） */
+    private static final int ZOMBIE_MAX_AGE_MINUTES = 120;
 
     private final ImportBatchMapper batchMapper;
     private final FileStorageMapper fileStorageMapper;
@@ -95,20 +101,64 @@ public class ImportServiceImpl implements ImportService {
         this.txStatus.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
-    /** 重启恢复：扫描 active_flag=1 的批次重新入队（单批事务中断会自动回滚，重跑整批即可）。 */
+    /**
+     * 重启恢复（P0-1）：扫描 active_flag=1 的批次走 {@link #resume(Long)} 重新入队。
+     *
+     * <p>不能复用 {@link #dispatch(Long)}——后者要求 active_flag=0（新建占位），
+     * 对扫出的 active=1 批次恒不命中抛 409，导致该 key 被永久锁死。
+     * 逐条 try/catch：一个批次失败不得阻断其余批次恢复。</p>
+     */
     @PostConstruct
     public void resumeUnfinished() {
         try {
             List<ImportBatch> active = batchMapper.selectList(new LambdaQueryWrapper<ImportBatch>()
                     .eq(ImportBatch::getActiveFlag, 1));
             for (ImportBatch b : active) {
-                dispatch(b.getId());
-                log.info("[import] 重启恢复批次 {}", b.getBatchNo());
+                try {
+                    resume(b.getId());
+                    log.info("[import] 重启恢复批次 {}", b.getBatchNo());
+                } catch (Exception e) {
+                    log.error("[import] 重启恢复失败 批次={}（该类型可能被占位锁死，需人工介入）", b.getBatchNo(), e);
+                }
             }
+            // 兜底巡检：释放运行期线程已死、active_flag 卡 1 且超过阈值的僵尸批次
+            releaseZombieBatches();
         } catch (Exception e) {
             // 表可能尚未建（首次启动 Flyway 未跑），不阻断启动
             log.warn("[import] 重启恢复扫描跳过：{}", e.getMessage());
         }
+    }
+
+    /**
+     * 僵尸批次兜底（P0-1）：释放 active_flag=1 且 started_at 超过 {@link #ZOMBIE_MAX_AGE_MINUTES} 的批次。
+     *
+     * <p>场景：进程长期不重启期间某批次线程异常退出但 active_flag 未回滚，重启恢复救不到（只有真重启才扫）。
+     * 触发点：①每次启动（{@link #resumeUnfinished}）；②新建提交占位失败时的机会式巡检（{@link #dispatch}）。
+     * 后者是天然节流——正常提交零成本，只有同 key 被卡住时才查库，覆盖"长期不重启时段某 key 锁死"窗口。
+     * 返回释放条数便于测试断言。</p>
+     */
+    public int releaseZombieBatches() {
+        LocalDateTime deadline = LocalDateTime.now().minusMinutes(ZOMBIE_MAX_AGE_MINUTES);
+        List<ImportBatch> zombies = batchMapper.selectList(new LambdaQueryWrapper<ImportBatch>()
+                .eq(ImportBatch::getActiveFlag, 1)
+                .isNotNull(ImportBatch::getStartedAt)
+                .lt(ImportBatch::getStartedAt, deadline));
+        int released = 0;
+        for (ImportBatch b : zombies) {
+            int n = batchMapper.update(null, new LambdaUpdateWrapper<ImportBatch>()
+                    .eq(ImportBatch::getId, b.getId())
+                    .eq(ImportBatch::getActiveFlag, 1)
+                    .set(ImportBatch::getActiveFlag, 0)
+                    .set(ImportBatch::getStatus, ImportStatus.STATUS_FAILED)
+                    .set(ImportBatch::getPhase, ImportStatus.PHASE_DONE)
+                    .set(ImportBatch::getFinishedAt, LocalDateTime.now())
+                    .set(ImportBatch::getRemark, "进程中断超时，自动释放占位，请重新提交"));
+            if (n > 0) {
+                released++;
+                log.warn("[import] 僵尸批次已释放 批次={} key={} startedAt={}", b.getBatchNo(), b.getImportKey(), b.getStartedAt());
+            }
+        }
+        return released;
     }
 
     @Override
@@ -131,9 +181,14 @@ public class ImportServiceImpl implements ImportService {
     }
 
     @Override
-    public String submit(String key, MultipartFile file, Long fileStorageId, Long operatorId, String parentBatchNo) {
+    public String submit(String key, MultipartFile file, Long fileStorageId, Long operatorId, String parentBatchNo, boolean force) {
         requireHandler(key);
         if (fileStorageId == null) throw new BizException("缺少原始文件 fileStorageId");
+        // P1-2/P2-1：文件字节上限在落库前真正生效（此前 MAX_FILE_BYTES 是死常量，
+        // 实际由 FileServiceImpl.MAX_SIZE=20MB 兜底，口径与方案 v3 的 5MB 不符）
+        if (file.getSize() > MAX_FILE_BYTES) {
+            throw new BizException("文件超过 5MB，请拆分后重新提交");
+        }
         if (parentBatchNo != null && !parentBatchNo.isBlank()) {
             // 修正批次：目标必须是本人提交的 FAILED 批次
             ImportBatch parent = batchMapper.selectOne(new LambdaQueryWrapper<ImportBatch>()
@@ -146,6 +201,28 @@ public class ImportServiceImpl implements ImportService {
             }
         }
 
+        final String sha;
+        try {
+            sha = sha256(file.getBytes());
+        } catch (IOException e) {
+            throw new BizException("读取上传文件失败：" + e.getMessage());
+        }
+        // P1-2：同一文件（同 key + 同 sha）已成功导入过则要求显式确认，防网络重试点两遍
+        // 导致期初单据账目翻倍。修正重导（parentBatchNo 非空）走的是 FAILED 批次，不适用此查重。
+        if (!force && (parentBatchNo == null || parentBatchNo.isBlank())) {
+            List<ImportBatch> same = batchMapper.selectList(new LambdaQueryWrapper<ImportBatch>()
+                    .eq(ImportBatch::getImportKey, key)
+                    .eq(ImportBatch::getFileSha256, sha)
+                    .in(ImportBatch::getStatus, ImportStatus.STATUS_SUCCESS, ImportStatus.STATUS_PARTIAL)
+                    .ne(ImportBatch::getActiveFlag, 1)
+                    .last("LIMIT 1"));
+            if (!same.isEmpty()) {
+                ImportBatch prev = same.get(0);
+                throw new BizException(409, "该文件已于 " + prev.getCreatedAt()
+                        + " 成功导入过（批次 " + prev.getBatchNo() + "），确认重导请勾选强制重导");
+            }
+        }
+
         String batchNo = "IMP-" + LocalDate.now().format(BATCH_DATE) + "-"
                 + UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase(Locale.ROOT);
         ImportBatch b = new ImportBatch();
@@ -154,6 +231,7 @@ public class ImportServiceImpl implements ImportService {
         b.setOperatorId(operatorId);
         b.setFileStorageId(fileStorageId);
         b.setFileName(file.getOriginalFilename());
+        b.setFileSha256(sha);
         b.setParentBatchNo(parentBatchNo == null || parentBatchNo.isBlank() ? null : parentBatchNo);
         b.setPhase(ImportStatus.PHASE_QUEUED);
         b.setStatus(ImportStatus.STATUS_QUEUED);
@@ -165,32 +243,66 @@ public class ImportServiceImpl implements ImportService {
         b.setProgressPct(0);
         b.setNotifySent(0);
         b.setCreatedBy(operatorId);
-        try {
-            b.setFileSha256(sha256(file.getBytes()));
-        } catch (IOException e) {
-            throw new BizException("读取上传文件失败：" + e.getMessage());
-        }
         batchMapper.insert(b);
         dispatch(b.getId());
         return batchNo;
     }
 
-    /** 派发到线程池；占用 active_flag 失败（同 key 已有在跑）返回 409 提示。 */
+    /** 新建提交：抢占 active_flag 占位（要求当前 0→1，生成列 uk_active 兜底同 key 串行）。 */
     private void dispatch(Long batchId) {
-        // 先置处理中（唯一索引兜底同 key 串行）
-        int updated = batchMapper.update(new ImportBatch(), new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ImportBatch>()
+        if (!tryOccupy(batchId)) {
+            // 占位被占：先做一次机会式僵尸巡检——进程长期不重启时，若某批次线程异常退出
+            // 且未走 finally 回滚，active_flag 会卡 1 直到下次重启，期间该 key 永久不可用。
+            // 注意僵尸占的是 uk_active 唯一坑位：tryOccupy 撞的是 DuplicateKeyException，
+            // 必须捕获后巡检再重试一次，否则新提交会直接 500/409 把用户挡在外面。
+            int released = releaseZombieBatches();
+            if (released > 0 && tryOccupy(batchId)) {
+                log.info("[import] 僵尸占位已释放，批次 {} 重新抢占成功", batchId);
+            } else {
+                throw new BizException(409, "该导入类型已有任务在处理中，请稍后再试");
+            }
+        }
+        submitToExecutor(batchId);
+    }
+
+    /** 抢占 active_flag 0→1；唯一键冲突（同 key 已有 active）视为占位失败，返回 false。 */
+    private boolean tryOccupy(Long batchId) {
+        try {
+            return batchMapper.update(null, new LambdaUpdateWrapper<ImportBatch>()
+                    .eq(ImportBatch::getId, batchId)
+                    .eq(ImportBatch::getActiveFlag, 0)
+                    .set(ImportBatch::getActiveFlag, 1)
+                    .set(ImportBatch::getStatus, ImportStatus.STATUS_PROCESSING)) > 0;
+        } catch (DuplicateKeyException e) {
+            log.warn("[import] 批次 {} 占位撞唯一键（同 key 已有 active 任务）", batchId);
+            return false;
+        }
+    }
+
+    /**
+     * 重启恢复：占位（active_flag=1）已存在，只刷新状态并重新入队。
+     *
+     * <p>不要求 active_flag=0——扫出来的就是 1，复用 dispatch 的占位条件恒不命中。
+     * 若并发下已被处理/人工解锁（updated=0），跳过即可，不抛异常也不释放别人的占位。</p>
+     */
+    private void resume(Long batchId) {
+        int updated = batchMapper.update(null, new LambdaUpdateWrapper<ImportBatch>()
                 .eq(ImportBatch::getId, batchId)
-                .eq(ImportBatch::getActiveFlag, 0)
-                .set(ImportBatch::getActiveFlag, 1)
+                .eq(ImportBatch::getActiveFlag, 1)
                 .set(ImportBatch::getStatus, ImportStatus.STATUS_PROCESSING));
         if (updated == 0) {
-            throw new BizException(409, "该导入类型已有任务在处理中，请稍后再试");
+            log.warn("[import] 恢复跳过：批次 {} 占位已释放", batchId);
+            return;
         }
+        submitToExecutor(batchId);
+    }
+
+    /** 统一入队；队列打满则回滚 active_flag 让批次可重试。 */
+    private void submitToExecutor(Long batchId) {
         try {
             importExecutor.execute(() -> runPipeline(batchId));
         } catch (RejectedExecutionException e) {
-            // 队列打满：回滚 active_flag，让批次回到可重试状态并提示
-            batchMapper.update(new ImportBatch(), new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ImportBatch>()
+            batchMapper.update(null, new LambdaUpdateWrapper<ImportBatch>()
                     .eq(ImportBatch::getId, batchId)
                     .set(ImportBatch::getActiveFlag, 0)
                     .set(ImportBatch::getStatus, ImportStatus.STATUS_QUEUED));
@@ -235,8 +347,7 @@ public class ImportServiceImpl implements ImportService {
                 Map<Integer, String> errMap = new LinkedHashMap<>();
                 List<ImportBatch.ErrorRow> errRows = new ArrayList<>();
                 for (ImportHandler.RowError re : vr.getErrors()) {
-                    int physical = re.getRowNo() >= 1 && re.getRowNo() <= rowNos.size()
-                            ? rowNos.get(re.getRowNo() - 1) : (re.getRowNo() + 1);
+                    int physical = ExcelReadUtil.physicalRowNo(re.getRowNo(), rowNos);
                     errMap.put(physical, re.getMessage());
                     ImportBatch.ErrorRow er = new ImportBatch.ErrorRow();
                     er.setRowNo(physical);
@@ -359,6 +470,25 @@ public class ImportServiceImpl implements ImportService {
         }
     }
 
+    /**
+     * 通知「查看详情」跳转地址（2026-12-09）：导入历史无独立路由，是各业务页内的抽屉。
+     * 按 importKey 映射到模块页 route_path，附 importDrawer 参数让前端自动打开对应抽屉。
+     * customer/goods 无独立页面，入口挂在 /project 的「客户档案/货物档案」抽屉里。
+     */
+    static String importLinkUrl(String importKey) {
+        String path = switch (importKey == null ? "" : importKey) {
+            case "user_opening" -> "/system/user";
+            case "org_opening" -> "/system/org";
+            case "invoice_opening" -> "/invoice";
+            case "receipt_opening" -> "/receipt";
+            case "receivable_opening" -> "/receivable";
+            case "shipment_opening" -> "/shipment";
+            case "project_opening", "customer", "goods" -> "/project";
+            default -> "/dashboard";
+        };
+        return path + "?importDrawer=" + (importKey == null ? "" : importKey);
+    }
+
     /** 完成通知（dedup_key 防重） */
     private void notifyResult(Long batchId, String importName, String status, int failRows) {
         ImportBatch b = batchMapper.selectById(batchId);
@@ -371,7 +501,10 @@ public class ImportServiceImpl implements ImportService {
             cmd.setReceivers(b.getOperatorId() == null ? List.of() : List.of(b.getOperatorId()));
             cmd.setBizType("IMPORT");
             cmd.setBizId(String.valueOf(batchId));
-            cmd.setLinkUrl("/import-history");
+            // 导入历史不是独立路由页，而是各业务页内的 ImportDrawer 弹窗。
+            // 按 key 跳到对应模块页并带 importDrawer 参数，前端 ImportButton/MasterDataDrawer
+            // 读到此参数会自动打开抽屉并定位「导入历史」Tab（2026-12-09 虎哥报障）。
+            cmd.setLinkUrl(importLinkUrl(b.getImportKey()));
             cmd.setDedupKey("import:" + b.getBatchNo());
             cmd.setVars(Map.of(
                     "batchNo", b.getBatchNo(),
@@ -392,9 +525,15 @@ public class ImportServiceImpl implements ImportService {
     }
 
     @Override
-    public ImportBatch detail(Long id) {
+    public ImportBatch detail(Long id, Long operatorId) {
         ImportBatch b = batchMapper.selectById(id);
-        if (b == null) throw new BizException("批次不存在");
+        if (b == null) throw new BizException(404, "批次不存在");
+        // P1-1：列表按本人过滤，但按 ID 直取详情/下载错误文件必须校验归属，防自增 ID 枚举越权。
+        // 管理员（SecurityContextUtils.isAdmin）放行；其余仅本人可见。用 404 不用 403，避免 ID 探测。
+        boolean admin = SecurityContextUtils.isAdmin();
+        if (!admin && (operatorId == null || !operatorId.equals(b.getOperatorId()))) {
+            throw new BizException(404, "批次不存在");
+        }
         return b;
     }
 
@@ -410,8 +549,8 @@ public class ImportServiceImpl implements ImportService {
     }
 
     @Override
-    public byte[] errorWorkbook(Long id) {
-        ImportBatch b = detail(id);
+    public byte[] errorWorkbook(Long id, Long operatorId) {
+        ImportBatch b = detail(id, operatorId);
         if (!ImportStatus.STATUS_FAILED.equals(b.getStatus())) {
             throw new BizException("只有失败批次才能下载错误行");
         }
@@ -446,7 +585,9 @@ public class ImportServiceImpl implements ImportService {
 
     @Override
     public void archive(Long id, Long operatorId) {
-        ImportBatch b = detail(id);
+        // 归档是管理员操作（@RequirePerm("import:archive")），不走带归属校验的 detail
+        ImportBatch b = batchMapper.selectById(id);
+        if (b == null) throw new BizException(404, "批次不存在");
         if (!ImportStatus.isTerminal(b.getStatus())) {
             throw new BizException("只有已完成的批次才能归档");
         }

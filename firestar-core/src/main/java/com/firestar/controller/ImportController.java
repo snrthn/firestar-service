@@ -68,7 +68,8 @@ public class ImportController {
     @RequirePerm("import:{key}")
     public Result<Map<String, Object>> submit(@PathVariable String key,
                                               @RequestParam("file") MultipartFile file,
-                                              @RequestParam(required = false) String parentBatchNo) {
+                                              @RequestParam(required = false) String parentBatchNo,
+                                              @RequestParam(required = false, defaultValue = "false") boolean force) {
         // 类型级权限 import:{key} 由 PermissionInterceptor 解析 @RequirePerm 的路径变量校验；
         // 这里只保留 key 存在性校验（非法 key 给友好提示，而不是 403）
         importService.requireHandler(key);
@@ -76,7 +77,7 @@ public class ImportController {
         FileVO vo = fileService.upload(file, "import", null, null, null, false);
         String batchNo;
         try {
-            batchNo = importService.submit(key, file, vo.getId(), operatorId, parentBatchNo);
+            batchNo = importService.submit(key, file, vo.getId(), operatorId, parentBatchNo, force);
         } catch (BizException e) {
             // 提交失败（如 409 同 key 在跑 / 修正目标非法）→ 清理刚传的孤儿文件
             try {
@@ -89,10 +90,11 @@ public class ImportController {
         return Result.success(Map.of("batchNo", batchNo));
     }
 
-    /** 批次详情 */
+    /** 批次详情（非本人非管理员 → 404） */
     @GetMapping("/batches/{id}")
     public Result<ImportBatch> detail(@PathVariable Long id) {
-        return Result.success(importService.detail(id));
+        Long me = DataScopeHelper.currentUserId(userMapper);
+        return Result.success(importService.detail(id, me));
     }
 
     /** 导入历史（可按类型过滤；默认只看本人提交） */
@@ -106,7 +108,8 @@ public class ImportController {
     /** 下载错误回执 xlsx（含错误信息列 + 隐藏批次号/行号） */
     @GetMapping("/batches/{id}/errors.xlsx")
     public ResponseEntity<ByteArrayResource> errorWorkbook(@PathVariable Long id) {
-        byte[] bytes = importService.errorWorkbook(id);
+        Long me = DataScopeHelper.currentUserId(userMapper);
+        byte[] bytes = importService.errorWorkbook(id, me);
         return attachment(bytes, "import-errors-" + id + ".xlsx");
     }
 

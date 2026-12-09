@@ -1,6 +1,7 @@
 package com.firestar.common;
 
 import com.firestar.dto.ImportColumnDef;
+import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DataFormatter;
@@ -30,10 +31,33 @@ public final class ExcelReadUtil {
     /** 单次导入硬上限（方案 v3） */
     public static final int MAX_ROWS = 2000;
 
+    /**
+     * POI zip bomb 防护（P2-1）：XSSFWorkbook 默认解压比不设防，20MB 的 xlsx 可解压出 GB 级内存。
+     * 解压比下限 0.01——压缩率异常（解压后/压缩前 >100 倍）判定为 bomb 直接抛异常。
+     * 必须在首次 new XSSFWorkbook 之前设置，放静态块确保只执行一次。
+     * 注意：不要调 IOUtils.setByteArrayMaxOverride 设小值——POI 写 2000 行会申请 ~100MB 临时数组，
+     * 设 64MB 会误伤正常大文件（本模块自己的单测就踩过）。
+     */
+    static {
+        ZipSecureFile.setMinInflateRatio(0.01);
+    }
+
     private static final String HIDDEN_BATCH = "_batch_no";
     private static final String HIDDEN_ROW = "_row_no";
 
     private ExcelReadUtil() {
+    }
+
+    /**
+     * 逻辑行号 → Excel 物理行号（P0-2 抽出的纯函数，带越界回退）。
+     *
+     * <p>{@code rowNos} 是解析时记录的物理行号列表（跳过全空行后与逻辑下标错位）。
+     * 校验器报的是逻辑下标 1..N，错误回执要标物理行号，必须走这里映射。
+     * 越界（修正文件里手工加了行）时回退为 {@code logical + 1}。</p>
+     */
+    public static int physicalRowNo(int logicalRowNo, List<Integer> rowNos) {
+        return logicalRowNo >= 1 && logicalRowNo <= rowNos.size()
+                ? rowNos.get(logicalRowNo - 1) : logicalRowNo + 1;
     }
 
     /** 解析结果 */
@@ -98,16 +122,17 @@ public final class ExcelReadUtil {
             Integer rowIdx = titleToIdx.get(HIDDEN_ROW);
 
             int last = sheet.getLastRowNum();
-            int dataCount = last; // 数据行数（去掉表头行 0）
-            if (dataCount > MAX_ROWS) {
-                throw new IllegalArgumentException("单次最多 " + MAX_ROWS + " 行，实际 " + dataCount
-                        + " 行，请拆分为多个文件后重新提交");
-            }
+            int dataCount = 0; // P2-2：先数非空行再判上限，避免末尾格式化空行误拒合法文件
 
             for (int r = 1; r <= last; r++) {
                 Row row = sheet.getRow(r);
                 if (row == null || isBlank(row, fmt)) {
-                    continue; // 跳过全空行
+                    continue; // 跳过全空行（含 Excel 常见的末尾格式化空行）
+                }
+                dataCount++;
+                if (dataCount > MAX_ROWS) {
+                    throw new IllegalArgumentException("单次最多 " + MAX_ROWS + " 行非空数据，实际超过 "
+                            + MAX_ROWS + " 行，请拆分为多个文件（或删除文件末尾空行）后重新提交");
                 }
                 Map<String, String> record = new HashMap<>();
                 for (ImportColumnDef col : columns) {

@@ -25,18 +25,19 @@ public interface ImportService {
      * @param fileStorageId 已上传到 FileStorage 的文件 ID（biz_type=import）
      * @param operatorId    提交人
      * @param parentBatchNo 修正批次指向的原批次号（可为 null）
+     * @param force         true=确认强制重导（同文件已成功导入过时的二次确认）
      * @return 批次号
      */
-    String submit(String key, MultipartFile file, Long fileStorageId, Long operatorId, String parentBatchNo);
+    String submit(String key, MultipartFile file, Long fileStorageId, Long operatorId, String parentBatchNo, boolean force);
 
-    /** 批次详情 */
-    ImportBatch detail(Long id);
+    /** 批次详情（operatorId=当前用户；非本人非管理员抛 404，防 ID 枚举越权） */
+    ImportBatch detail(Long id, Long operatorId);
 
     /** 导入历史（可按类型 / 操作人过滤） */
     List<ImportBatch> history(String importKey, Long operatorId, Integer limit);
 
-    /** 生成错误回执 xlsx（仅 FAILED 批次） */
-    byte[] errorWorkbook(Long id);
+    /** 生成错误回执 xlsx（仅 FAILED 批次，校验归属） */
+    byte[] errorWorkbook(Long id, Long operatorId);
 
     /** 生成空模板 xlsx（代码现场生成，不落盘） */
     byte[] template(String key);
