@@ -132,7 +132,19 @@ public class WriteOffServiceImpl implements WriteOffService {
         if (projectId != null) {
             rq.eq(Receivable::getProjectId, projectId);
         }
-        List<Receivable> receivables = receivableMapper.selectList(rq);
+        List<Receivable> receivables = receivableMapper.selectList(rq).stream()
+                // ① 红字应收单（退货冲减生成的贷项备忘）必须排除：它是「负向凭证」，
+                //    不是待回款项。unreceived_amount 恒为正（红字应收 received 恒 0），
+                //    不排除会让退货后的红字应收挂在差异池里被当成「还欠客户一笔」，
+                //    诱导人工去手工红冲退款，反而虚增未收款（2026-12-09 实锤）。
+                //    与收款侧同为内存过滤：docDirection 老数据可能 NULL，.ne 会把 NULL 行也误排除。
+                .filter(v -> !"RED".equals(v.getDocDirection()))
+                // ② 已被红字应收全额冲抵的蓝字应收同样排除：退货时原蓝字应收「一动不动」
+                //    （审计范式：冲减全走红字单），但货已退、客户不会再付这笔钱。
+                //    若仍留在池里，就是一笔收不回的「待回款」，与项目详情「未收余额」直接打架
+                //    （项目级净额已由红字单抵扣，本单级却仍挂着全额）。
+                .filter(v -> !isFullyOffsetByRed(v))
+                .collect(Collectors.toList());
         // 收款单侧：已收款 + 有未核销余额（红冲单内存过滤——docDirection 老数据可能 NULL，
         // .ne 会把 NULL 行也误排除，与 amountsOf 的 RED 判断保持内存过滤）
         LambdaQueryWrapper<Receipt> pq = new LambdaQueryWrapper<Receipt>()
@@ -214,11 +226,20 @@ public class WriteOffServiceImpl implements WriteOffService {
                 .stream().filter(r -> !"RED".equals(r.getDocDirection()))
                 .collect(Collectors.toList());
         // 应收单：有未回款余额，日期早优先
+        // 红字应收单（docDirection=RED）必须排除——与差异池同口径：
+        // 它是退货冲减生成的贷项备忘（负向凭证），不是待回款项；
+        // 若参与配对，rollReceivableReceived 会把它的 received 从 0 冲成正数，
+        // 破坏「红字应收 received 恒为 0」的约定（与 applyWriteOffs 的消耗语义冲突）。
         List<Receivable> receivables = receivableMapper.selectList(new LambdaQueryWrapper<Receivable>()
-                .eq(Receivable::getProjectId, projectId)
-                .gt(Receivable::getUnreceivedAmount, BigDecimal.ZERO)
-                .orderByAsc(Receivable::getReceivableDate)
-                .orderByAsc(Receivable::getId));
+                        .eq(Receivable::getProjectId, projectId)
+                        .gt(Receivable::getUnreceivedAmount, BigDecimal.ZERO)
+                        .orderByAsc(Receivable::getReceivableDate)
+                        .orderByAsc(Receivable::getId))
+                .stream().filter(v -> !"RED".equals(v.getDocDirection()))
+                // 已被红字应收全额冲抵的蓝字应收排除——与差异池同口径：
+                // 货已退，钱收不回来，配对它只会把收款核销到一笔收不回的账上。
+                .filter(v -> !isFullyOffsetByRed(v))
+                .collect(Collectors.toList());
         AutoMatchResultVO result = new AutoMatchResultVO();
         result.setMatchCount(0);
         result.setTotalAmount(BigDecimal.ZERO);
@@ -331,7 +352,26 @@ public class WriteOffServiceImpl implements WriteOffService {
         w.setExt(ext);
         w.setOperatorId(currentUserId());
         writeOffMapper.updateById(w);
-        rollReceivableReceived(w.getReceivableId(), w.getAmount(), red);
+        // 目标为红字应收单（退货生成的贷项备忘）时，正向核销走的是「消耗」语义
+        // （applyWriteOffs 的 RED 分支）：只累加 writtenOff、结清贷项，
+        // 不动 received/unreceived（红字应收 received 恒为 0）。
+        // 反核销必须与之对称：回退 writtenOff/恢复 unwrittenOff，
+        // 绝不能走 rollReceivableReceived——那会把 received 从 0 冲成正数、
+        // unreceived 归零，等于凭空造出一笔「已回款 7 万」，直接破坏账实。
+        if (rec != null && "RED".equals(rec.getDocDirection())) {
+            BigDecimal receivableAmt = nz(rec.getReceivableAmount());
+            BigDecimal writtenOff = nz(rec.getWrittenOffAmount()).subtract(w.getAmount());
+            if (writtenOff.signum() < 0) {
+                writtenOff = BigDecimal.ZERO;
+            }
+            rec.setWrittenOffAmount(writtenOff);
+            rec.setUnwrittenOffAmount(receivableAmt.subtract(writtenOff));
+            receivableMapper.updateById(rec);
+            log.info("[writeoff] 反核销红字应收消耗口径 id={} receivableId={} amount={} writtenOff={}",
+                    w.getId(), w.getReceivableId(), w.getAmount(), writtenOff);
+        } else {
+            rollReceivableReceived(w.getReceivableId(), w.getAmount(), red);
+        }
         recalcReceiptWritten(w.getReceiptId());
         log.info("[writeoff] 反核销 receiptLedger id={} receiptId={} receivableId={} amount={} red={}",
                 w.getId(), w.getReceiptId(), w.getReceivableId(), w.getAmount(), red);
@@ -416,6 +456,33 @@ public class WriteOffServiceImpl implements WriteOffService {
                     ? receiptNos.get(vo.getBizId()) : invoiceNos.get(vo.getBizId()));
             vo.setCreatedByName(vo.getCreatedBy() == null ? null : userNames.get(vo.getCreatedBy()));
         }
+    }
+
+    /**
+     * 蓝字应收单是否已被红字应收全额冲抵（货已退完，该收的钱收不回来了）。
+     *
+     * <p>判据：存在指向本单的红字应收单（original_receivable_id = 本单 id），
+     * 且这些红字单的金额之和 ≥ 本单的未回款余额。退货时原蓝字单「一动不动」
+     * （审计范式：冲减全走红字单），但业务上货已退 → 这笔应收不该再进差异池，
+     * 否则会挂出一笔永远收不回的「待回款」，与项目级净额口径打架。</p>
+     *
+     * <p>部分退货（红字额 &lt; 未回款余额）不算全额冲抵，剩下的部分仍可回收，照常进池。</p>
+     */
+    private boolean isFullyOffsetByRed(Receivable v) {
+        if (v.getId() == null) {
+            return false;
+        }
+        List<Receivable> reds = receivableMapper.selectList(new LambdaQueryWrapper<Receivable>()
+                .eq(Receivable::getOriginalReceivableId, v.getId())
+                .eq(Receivable::getDocDirection, "RED"));
+        if (reds.isEmpty()) {
+            return false;
+        }
+        BigDecimal redTotal = reds.stream()
+                .map(Receivable::getReceivableAmount)
+                .filter(Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        return redTotal.compareTo(nz(v.getUnreceivedAmount())) >= 0;
     }
 
     private PoolItemVO poolItem(Long id, String no, BigDecimal amount,
