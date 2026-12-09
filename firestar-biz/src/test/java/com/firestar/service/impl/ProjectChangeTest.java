@@ -203,10 +203,15 @@ class ProjectChangeTest {
 
         assertEquals(9L, id);
         ArgumentCaptor<ProjectChange> cap = ArgumentCaptor.forClass(ProjectChange.class);
-        verify(changeMapper, times(2)).updateById(cap.capture());
-        ProjectChange saved = cap.getAllValues().get(0);
+        // 2026-12-09 重构（7f01791）：单号改为「insert 前按当日序号生成」，不再有
+        // 「先插单 → 回填 change_no 再 updateById」那一次写；整条链路只剩
+        // 发起审批后写 processInstanceId + APPROVING 的一次 updateById。
+        verify(changeMapper, times(1)).updateById(cap.capture());
+        ProjectChange saved = cap.getValue();
         assertEquals("A", saved.getWindowType());
         assertEquals("APPROVING", saved.getApprovalStatus());
+        assertNotNull(saved.getChangeNo(), "单号必须在 insert 前生成（列 NOT NULL，无默认值）");
+        assertTrue(saved.getChangeNo().startsWith("CHG-"), "单号格式 CHG-yyyyMMdd-NNN：" + saved.getChangeNo());
         verify(engine).start(eq("project_change"), eq("9"), any());
         verify(changeItemMapper).insert(any(ProjectChangeItem.class));
     }
@@ -224,8 +229,9 @@ class ProjectChangeTest {
         service.create(1L, req("调整", new BigDecimal("105")));
 
         ArgumentCaptor<ProjectChange> cap = ArgumentCaptor.forClass(ProjectChange.class);
-        verify(changeMapper, times(2)).updateById(cap.capture());
-        assertEquals("B", cap.getAllValues().get(0).getWindowType());
+        // 同上：单号前置生成后不再有回填 update，只剩审批发起后那一次
+        verify(changeMapper, times(1)).updateById(cap.capture());
+        assertEquals("B", cap.getValue().getWindowType());
     }
 
     // ========== 增量 diff 应用（通过反射调私有 applyChange 锁定核心算法） ==========

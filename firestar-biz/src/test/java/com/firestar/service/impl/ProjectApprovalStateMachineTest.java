@@ -77,6 +77,9 @@ class ProjectApprovalStateMachineTest {
         project = new Project();
         project.setId(1001L);
         project.setProjectName("ut-approval-project");
+        // 2026-12-09：submit 前新增三道闸（客户/销售经理/金额），夹具必须给齐，
+        // 否则用例测的就不是状态机而是新校验了
+        project.setCustomerId(1L);
         project.setContractAmount(new BigDecimal("10000"));
         project.setApprovalStatus("DRAFT");
         project.setSalesManagerId(7L);
@@ -130,6 +133,20 @@ class ProjectApprovalStateMachineTest {
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> service.submit(1001L));
         assertTrue(ex.getMessage().contains("货物明细"));
+        verifyNoInteractions(engine);
+    }
+
+    @Test
+    @DisplayName("客户为空的草稿不可提交：批准后单据锁死就补不回来了")
+    void submit_noCustomer_rejected() {
+        // 回归 2026-12-09 线上实例 PJ-20261209-0002（customer_id=0 一路走到 APPROVED）
+        project.setCustomerId(0L);
+        when(mapper.selectById(1001L)).thenReturn(project);
+        when(itemMapper.selectCount(any())).thenReturn(1L);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> service.submit(1001L));
+        assertTrue(ex.getMessage().contains("客户名称"));
         verifyNoInteractions(engine);
     }
 
